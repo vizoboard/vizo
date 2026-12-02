@@ -1,0 +1,117 @@
+import { useEffect, useState } from "react";
+import { api, fmtTime, type Me } from "../lib/api";
+import { Header } from "../components/Header";
+import { CopyField } from "../components/Dialogs";
+
+interface Token {
+  id: string;
+  name: string;
+  created_at: number;
+  last_used_at: number | null;
+}
+
+export function Settings({ me }: { me: Me }) {
+  const [tokens, setTokens] = useState<Token[]>([]);
+  const [fresh, setFresh] = useState<string | null>(null);
+  const load = () => api<Token[]>("/api/tokens").then(setTokens);
+  useEffect(() => {
+    load();
+    document.title = "Connect AI agents · Vizo";
+  }, []);
+  const create = async () => {
+    const name = prompt("Token name (e.g. 'laptop claude code')", "API token");
+    if (!name) return;
+    const r = await api<{ token: string }>("/api/tokens", { method: "POST", json: { name } });
+    setFresh(r.token);
+    load();
+  };
+  const revoke = async (id: string) => {
+    if (!confirm("Revoke this token? Agents using it will stop working.")) return;
+    await api(`/api/tokens/${id}`, { method: "DELETE" });
+    load();
+  };
+  const origin = location.origin;
+  const tok = fresh ?? "vz_YOUR_TOKEN";
+  // `--scope user` makes the server available in every project, not just the current directory.
+  const [userScope, setUserScope] = useState(true);
+  const scope = userScope ? " --scope user" : "";
+  const claudeLabel = (
+    <div className="row between cmd-label">
+      <label>Claude Code</label>
+      <label className="check" title="Add Vizo for all your projects instead of only the current one">
+        <input type="checkbox" checked={userScope} onChange={(e) => setUserScope(e.target.checked)} /> User scope
+      </label>
+    </div>
+  );
+
+  return (
+    <div className="page">
+      <Header me={me} />
+      <main className="container narrow">
+        <h1>Connect AI agents</h1>
+        <p className="muted">
+          Vizo is an MCP server. Agents can create boards, draw flowcharts, architecture, UML and mind maps, and annotate what you select — live, while you watch.
+        </p>
+
+        <h2>vizo-mcp (recommended)</h2>
+        <p>
+          A small local proxy: it lays diagrams out and handles images on your machine, so it has every tool. Uses a personal API token
+          (create one below).
+        </p>
+        {claudeLabel}
+        <CopyField value={`claude mcp add${scope} vizo -- npx -y vizo-mcp@latest --url ${origin} --token ${tok}`} />
+        <label>JSON config (Claude Desktop, etc.)</label>
+        <pre className="code">
+          {JSON.stringify({ mcpServers: { vizo: { command: "npx", args: ["-y", "vizo-mcp@latest", "--url", origin, "--token", tok] } } }, null, 2)}
+        </pre>
+
+        <h2>Remote MCP</h2>
+        <p>
+          For clients that can't run a local command (claude.ai connectors, for example). Sign in and approve access when asked. Agents can read
+          boards, add shapes, notes, connectors and images, and point at things — but not draw auto-laid-out diagrams, which need vizo-mcp.
+        </p>
+        {claudeLabel}
+        <CopyField value={`claude mcp add${scope} --transport http vizo ${origin}/mcp`} />
+        <label>Server URL (Claude Desktop / claude.ai connectors, Cursor, etc.)</label>
+        <CopyField value={`${origin}/mcp`} />
+        <p className="muted small">
+          Clients that accept custom headers can also call <code>{origin}/mcp</code> with <code>Authorization: Bearer {"<token>"}</code>.
+        </p>
+
+        <div className="row between">
+          <h2>API tokens</h2>
+          <button className="btn" onClick={create}>
+            + New token
+          </button>
+        </div>
+        {fresh && (
+          <div className="notice">
+            <b>Copy your new token now — it won't be shown again.</b>
+            <CopyField value={fresh} />
+          </div>
+        )}
+        <div className="list">
+          {tokens.length === 0 && <p className="muted">No tokens.</p>}
+          {tokens.map((t) => (
+            <div key={t.id} className="list-item">
+              <span>
+                <b>{t.name}</b> · created {fmtTime(t.created_at)} · {t.last_used_at ? `used ${fmtTime(t.last_used_at)}` : "never used"}
+              </span>
+              <button className="btn small danger" onClick={() => revoke(t.id)}>
+                Revoke
+              </button>
+            </div>
+          ))}
+        </div>
+
+        <h2>Try it</h2>
+        <p>Ask your agent something like:</p>
+        <pre className="code">Create a Vizo board and explain the architecture of this repo with a component diagram, then a sequence diagram of the main request flow.</pre>
+        <p className="muted small">Signed in as {me.email}. Agents act with your permissions.</p>
+        <p className="muted small">
+          Vizo is built on Excalidraw and other open-source software: <a href="/third-party-notices.txt">licenses</a>.
+        </p>
+      </main>
+    </div>
+  );
+}

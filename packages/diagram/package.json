@@ -1,0 +1,29 @@
+{
+  "name": "@vizo/diagram",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./export": "./src/export/svg.ts"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -p ."
+  },
+  "dependencies": {
+    "elkjs": "^0.12.1",
+    "fractional-indexing": "^3.2.0",
+    "perfect-freehand": "1.2.0",
+    "roughjs": "4.6.6",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0",
+    "vitest": "^5.1.0"
+  }
+}

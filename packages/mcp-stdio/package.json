@@ -1,0 +1,42 @@
+{
+  "name": "vizo-mcp",
+  "version": "0.3.2",
+  "description": "stdio MCP proxy for a Vizo whiteboard server",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vizoboard/vizo.git",
+    "directory": "packages/mcp-stdio"
+  },
+  "homepage": "https://github.com/vizoboard/vizo#readme",
+  "bugs": "https://github.com/vizoboard/vizo/issues",
+  "type": "module",
+  "bin": {
+    "vizo-mcp": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "fonts/README.md"
+  ],
+  "scripts": {
+    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node18 --external:@modelcontextprotocol/sdk --external:elkjs --external:zod --external:@resvg/resvg-js --outfile=dist/index.js --metafile=dist/meta.json --banner:js=\"import { createRequire as __vizoCreateRequire } from 'node:module'; const require = __vizoCreateRequire(import.meta.url);\" && node scripts/build-fonts.mjs && node scripts/build-notices.mjs",
+    "typecheck": "tsc -p .",
+    "prepublishOnly": "pnpm build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@resvg/resvg-js": "^2.6.2",
+    "elkjs": "^0.12.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@vizo/diagram": "workspace:*",
+    "esbuild": "^0.28.1",
+    "typescript": "^5.9.0",
+    "wawoff2": "^2.0.1"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

@@ -1,0 +1,7 @@
+# Copy to .dev.vars for local development.
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+# Enables /auth/dev-login (no Google needed). Never set in production.
+DEV_LOGIN=true
+PUBLIC_URL=http://localhost:8787
+ALLOWED_HOSTNAMES=

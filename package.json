@@ -1,0 +1,20 @@
+{
+  "name": "vizo",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "packageManager": "pnpm@10.29.2",
+  "scripts": {
+    "dev": "pnpm --filter @vizo/web build && pnpm --filter @vizo/worker dev",
+    "dev:web": "pnpm --filter @vizo/web dev",
+    "build": "pnpm -r build",
+    "test": "pnpm -r test",
+    "typecheck": "pnpm -r typecheck",
+    "deploy": "pnpm --filter @vizo/web build && pnpm --filter @vizo/worker run deploy"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "workerd"
+    ]
+  }
+}

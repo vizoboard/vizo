@@ -1,0 +1,445 @@
+import { env, runInDurableObject } from "cloudflare:test";
+import { exports } from "cloudflare:workers";
+import { describe, expect, it } from "vitest";
+import { bytesToDataURL, LAYOUT_VERSION, MIN_LAYOUT_VERSION, renderDiagram, type DiagramSpec } from "@vizo/diagram";
+import type { BoardRoom } from "../src/room";
+import { mayJoin } from "../src/auth";
+
+const BASE = "http://localhost";
+const fetchApp = (path: string, init?: RequestInit) => (exports as any).default.fetch(new Request(BASE + path, init)) as Promise<Response>;
+
+async function login(name: string): Promise<string> {
+  const r = await fetchApp(`/auth/dev-login?name=${name}`, { redirect: "manual" });
+  expect(r.status).toBe(302);
+  return r.headers.get("Set-Cookie")!.split(";")[0];
+}
+const json = (cookie: string, body?: unknown, method = "POST"): RequestInit => ({
+  method,
+  headers: { Cookie: cookie, "Content-Type": "application/json" },
+  body: body === undefined ? undefined : JSON.stringify(body),
+});
+
+async function mcp(token: string, name: string, args: unknown, extraHeaders: Record<string, string> = {}) {
+  const r = await fetchApp("/mcp", {
+    method: "POST",
+    headers: {
+      ...extraHeaders,
+      Authorization: `Bearer ${token}`,
+      Host: "localhost",
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      "MCP-Protocol-Version": "2025-06-18",
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+  });
+  const text = await r.text();
+  if (!text.includes("result")) console.log("MCP RAW", r.status, text.slice(0, 400));
+  const payload = text.includes("data: ") ? text.split("data: ")[1] : text;
+  return { status: r.status, body: JSON.parse(payload) };
+}
+
+describe("boards & access control", () => {
+  it("owner, share links and anonymous access", async () => {
+    const alice = await login("alice");
+    const bob = await login("bob");
+    const board = await (await fetchApp("/api/boards", json(alice, { title: "T" }))).json<any>();
+
+    expect((await fetchApp(`/api/boards/${board.id}`, { headers: { Cookie: alice } })).status).toBe(200);
+    expect((await fetchApp(`/api/boards/${board.id}`)).status).toBe(401);
+    expect((await fetchApp(`/api/boards/${board.id}`, { headers: { Cookie: bob } })).status).toBe(404);
+
+    const share = await (await fetchApp(`/api/boards/${board.id}/shares`, json(alice, { role: "viewer" }))).json<any>();
+    const viaLink = await fetchApp(`/api/boards/${board.id}?share=${share.token}`);
+    expect((await viaLink.json<any>()).role).toBe("viewer");
+    // viewer link cannot rename or manage shares
+    expect((await fetchApp(`/api/boards/${board.id}?share=${share.token}`, { method: "PATCH", body: '{"title":"x"}' })).status).toBe(403);
+    expect((await fetchApp(`/api/boards/${board.id}/shares?share=${share.token}`)).status).toBe(403);
+
+    await fetchApp(`/api/boards/${board.id}/shares/${share.token}`, json(alice, undefined, "DELETE"));
+    expect((await fetchApp(`/api/boards/${board.id}?share=${share.token}`)).status).toBe(401);
+  });
+});
+
+describe("BoardRoom reconciliation", () => {
+  it("accepts higher versions and tie-breaks on lower nonce", async () => {
+    const stub = env.BOARD_ROOM.get(env.BOARD_ROOM.idFromName("reconcile-test"));
+    await runInDurableObject(stub, async (room: BoardRoom) => {
+      const el = (version: number, versionNonce: number, x: number) => ({ id: "e1", type: "rectangle", version, versionNonce, x, y: 0, width: 1, height: 1, isDeleted: false, index: "a0" });
+      const r = room as any;
+      expect(r.reconcile([el(2, 50, 1)])).toHaveLength(1);
+      expect(r.reconcile([el(1, 1, 2)])).toHaveLength(0); // older
+      expect(r.reconcile([el(2, 60, 3)])).toHaveLength(0); // same version, higher nonce
+      expect(r.reconcile([el(2, 10, 4)])).toHaveLength(1); // same version, lower nonce wins
+      expect(room.getElements()[0].x).toBe(4);
+      // server writes always win
+      const [w] = room.applyServerElements([el(1, 0, 9)], { id: "u", name: "agent", kind: "agent" });
+      expect(w.version).toBe(3);
+    });
+  });
+});
+
+describe("large boards", () => {
+  it("snapshots a board whose JSON is over D1's 2 MB row limit, and restores it", async () => {
+    const alice = await login("dave");
+    const board = await (await fetchApp("/api/boards", json(alice, { title: "Big" }))).json<any>();
+    const stub = env.BOARD_ROOM.get(env.BOARD_ROOM.idFromName(board.id));
+    const N = 5000;
+    let rawBytes = 0;
+    await runInDurableObject(stub, async (room: BoardRoom) => {
+      const r = room as any;
+      r.setBoardId(board.id);
+      const els = Array.from({ length: N }, (_, i) => ({
+        id: `el${i}`, type: "text", version: 1, versionNonce: i, x: i * 3, y: i * 7, width: 200, height: 25, isDeleted: false,
+        text: `Element number ${i} with some label text ${(i * 7919) % 104729}`, strokeColor: "#1e1e1e", backgroundColor: "transparent",
+        fillStyle: "solid", strokeWidth: 2, roughness: 1, opacity: 100, angle: 0, seed: i * 31, groupIds: [], frameId: null, boundElements: null, locked: false,
+      }));
+      room.applyServerElements(els as any, { id: "u", name: "dave", kind: "human" });
+      rawBytes = JSON.stringify(room.getElements(false)).length;
+      await room.alarm();
+    });
+    expect(rawBytes).toBeGreaterThan(2_000_000);
+    const row = await env.DB.prepare("SELECT id, elements_json, length(elements_gz) AS gz, element_count FROM board_snapshots WHERE board_id = ?")
+      .bind(board.id)
+      .first<any>();
+    expect(row).toMatchObject({ elements_json: "", element_count: N });
+    expect(row.gz).toBeLessThan(rawBytes / 4);
+
+    // wipe the board, then restore the snapshot
+    await runInDurableObject(stub, async (room: BoardRoom) => {
+      room.applyServerElements(room.getElements(false).map((e) => ({ ...e, isDeleted: true })), { id: "u", name: "dave", kind: "human" });
+      expect(room.getElements(false)).toHaveLength(0);
+    });
+    expect((await fetchApp(`/api/boards/${board.id}/snapshots/${row.id}/restore`, json(alice, {}))).status).toBe(200);
+    await runInDurableObject(stub, async (room: BoardRoom) => {
+      const live = room.getElements(false);
+      expect(live).toHaveLength(N);
+      expect(live.find((e) => e.id === "el42")?.text).toBe("Element number 42 with some label text " + ((42 * 7919) % 104729));
+    });
+  });
+
+  it("moves images stored the old way (DO SQLite, chunked) to R2 when they're first needed", async () => {
+    const alice = await login("olga");
+    const board = await (await fetchApp("/api/boards", json(alice, { title: "Legacy" }))).json<any>();
+    const stub = env.BOARD_ROOM.get(env.BOARD_ROOM.idFromName(board.id));
+    // A real PNG header padded to > 2 MB of base64, so it was stored across several file_chunks rows.
+    const bytes = new Uint8Array(1_900_000);
+    bytes.set([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 1, 0, 0, 0, 0, 0x80]);
+    const big = bytesToDataURL(bytes, "image/png");
+    await runInDurableObject(stub, async (_room: BoardRoom, state) => {
+      const sql = state.storage.sql;
+      sql.exec("INSERT INTO meta (key, value) VALUES ('boardId', ?)", board.id);
+      sql.exec("INSERT INTO files (id, mime, data_url, created) VALUES ('big', 'image/png', '', 1)");
+      for (let i = 0, seq = 0; i < big.length; i += 1_000_000, seq++) sql.exec("INSERT INTO file_chunks (id, seq, data) VALUES ('big', ?, ?)", seq, big.slice(i, i + 1_000_000));
+      sql.exec("INSERT INTO files (id, mime, data_url, created) VALUES ('junk', 'text/plain', 'data:text/plain;base64,aGk=', 2)");
+    });
+    const res = await fetchApp(`/api/boards/${board.id}/files/big`, { headers: { Cookie: alice } });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toBe("image/png");
+    expect(new Uint8Array(await res.arrayBuffer())).toEqual(bytes);
+    await runInDurableObject(stub, async (room: BoardRoom, state) => {
+      const sql = state.storage.sql;
+      expect(sql.exec("SELECT count(*) AS n FROM files").one().n).toBe(0);
+      expect(sql.exec("SELECT count(*) AS n FROM file_chunks").one().n).toBe(0);
+      expect(await room.imageSizes(["big", "junk"])).toEqual([{ id: "big", mimeType: "image/png", width: 256, height: 128 }]);
+    });
+    expect(await env.FILES.head(`boards/${board.id}/junk`)).toBeNull(); // not an image: dropped
+  });
+});
+
+describe("images in R2", () => {
+  const be32 = (n: number) => [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
+  const pngBytes = (w: number, h: number) => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, ...be32(w), ...be32(h), 8, 6, 0, 0, 0]);
+  const put = (cookie: string | null, boardId: string, id: string, body: BodyInit, type = "image/png", extra: Record<string, string> = {}) =>
+    fetchApp(`/api/boards/${boardId}/files/${id}`, { method: "PUT", body, headers: { ...(cookie ? { Cookie: cookie } : {}), "Content-Type": type, ...extra } });
+  const get = (cookie: string | null, boardId: string, id: string, extra: Record<string, string> = {}) =>
+    fetchApp(`/api/boards/${boardId}/files/${id}`, { headers: { ...(cookie ? { Cookie: cookie } : {}), ...extra } });
+
+  it("editors upload, everyone with access downloads, and the first upload of an id wins", async () => {
+    const alice = await login("pat");
+    const board = await (await fetchApp("/api/boards", json(alice, { title: "Files" }))).json<any>();
+    expect((await put(alice, board.id, "f1", pngBytes(30, 20))).status).toBe(200);
+    expect((await put(alice, board.id, "f1", pngBytes(99, 99))).status).toBe(200); // ignored
+    const r = await get(alice, board.id, "f1");
+    expect(r.status).toBe(200);
+    expect(r.headers.get("Cache-Control")).toContain("immutable");
+    expect(new Uint8Array(await r.arrayBuffer())).toEqual(pngBytes(30, 20));
+    await runInDurableObject(env.BOARD_ROOM.get(env.BOARD_ROOM.idFromName(board.id)), async (room: BoardRoom) => {
+      expect(await room.imageSizes(["f1"])).toEqual([{ id: "f1", mimeType: "image/png", width: 30, height: 20 }]);
+    });
+
+    expect((await put(alice, board.id, "f2", "hello", "text/plain")).status).toBe(400);
+    expect((await put(alice, board.id, "f3", new Uint8Array(20_000_001))).status).toBe(413);
+    expect((await put(alice, board.id, "x.y", pngBytes(1, 1))).status).toBe(400);
+    expect((await put(alice, board.id, "ico", new Uint8Array([0, 0, 1, 0]), "image/x-icon")).status).toBe(200); // Excalidraw allows these, unmeasured
+    expect((await get(alice, board.id, "nope")).status).toBe(404);
+
+    // vizo-mcp uploads with its API token (no cookie), then places the image by fileId.
+    const { token } = await (await fetchApp("/api/tokens", json(alice, { name: "t" }))).json<any>();
+    expect((await put(null, board.id, "tok1", pngBytes(40, 10), "image/png", { Authorization: `Bearer ${token}` })).status).toBe(200);
+    expect((await put(null, board.id, "tok2", pngBytes(1, 1), "image/png", { Authorization: "Bearer vz_wrong" })).status).toBe(401);
+    const placed = (await mcp(token, "add_image", { boardId: board.id, fileId: "tok1", width: 80 })).body.result;
+    expect(JSON.parse(placed.content[0].text)).toMatchObject({ fileId: "tok1", natural: { width: 40, height: 10 }, width: 80, height: 20 });
+    const unknown = (await mcp(token, "add_image", { boardId: board.id, fileId: "nope" })).body.result;
+    expect(unknown.content[0].text).toContain("not on this board");
+
+    // Strangers get nothing; a view link can read but not write.
+    const mallory = await login("mallory");
+    expect((await get(mallory, board.id, "f1")).status).toBe(404);
+    expect((await put(mallory, board.id, "m1", pngBytes(1, 1))).status).toBe(404);
+    const link = await (await fetchApp(`/api/boards/${board.id}/shares`, json(alice, { role: "viewer" }))).json<any>();
+    expect((await get(null, board.id, "f1", { "X-Share-Token": link.token })).status).toBe(200);
+    expect((await put(null, board.id, "v1", pngBytes(1, 1), "image/png", { "X-Share-Token": link.token })).status).toBe(403);
+  });
+
+  it("sweeps images nothing has referenced for a week, and deletes them all with the board", async () => {
+    const alice = await login("quinn");
+    const board = await (await fetchApp("/api/boards", json(alice, { title: "Sweep" }))).json<any>();
+    for (const id of ["used", "gone", "snap", "fresh"]) expect((await put(alice, board.id, id, pngBytes(2, 2))).status).toBe(200);
+    const stub = env.BOARD_ROOM.get(env.BOARD_ROOM.idFromName(board.id));
+    const img = (id: string, fileId: string, isDeleted = false) => ({ id, type: "image", fileId, x: 0, y: 0, width: 2, height: 2, version: 1, versionNonce: 1, isDeleted });
+    const actor = { id: "u", name: "quinn", kind: "human" as const };
+    await runInDurableObject(stub, async (room: BoardRoom, state) => {
+      // "snap" is only in a stored snapshot; "gone" is referenced by nothing.
+      room.applyServerElements([img("e1", "snap")] as any, actor);
+      await room.alarm();
+      room.applyServerElements([img("e1", "snap", true), img("e2", "used")] as any, actor);
+      state.storage.sql.exec("DELETE FROM elements WHERE id = 'e1'"); // as if its tombstone expired
+      const old = Date.now() - 8 * 24 * 3600 * 1000;
+      state.storage.sql.exec("UPDATE file_meta SET last_ref = ? WHERE id != 'fresh'", old);
+      state.storage.sql.exec("DELETE FROM meta WHERE key = 'filesSwept'");
+      await room.alarm();
+      const left = state.storage.sql.exec<{ id: string }>("SELECT id FROM file_meta ORDER BY id").toArray().map((r) => r.id);
+      expect(left).toEqual(["fresh", "snap", "used"]);
+    });
+    expect(await env.FILES.head(`boards/${board.id}/gone`)).toBeNull();
+    expect(await env.FILES.head(`boards/${board.id}/used`)).not.toBeNull();
+
+    expect((await fetchApp(`/api/boards/${board.id}`, { method: "DELETE", headers: { Cookie: alice } })).status).toBe(200);
+    expect((await env.FILES.list({ prefix: `boards/${board.id}/` })).objects).toHaveLength(0);
+  });
+});
+
+describe("BoardRoom keep-alive", () => {
+  it("auto-responds to the client's exact ping string", async () => {
+    const stub = env.BOARD_ROOM.get(env.BOARD_ROOM.idFromName("ping-test"));
+    await runInDurableObject(stub, async (_room: BoardRoom, state) => {
+      const pair = state.getWebSocketAutoResponse();
+      expect(pair?.request).toBe(JSON.stringify({ type: "ping" }));
+      expect(pair?.response).toBe(JSON.stringify({ type: "pong" }));
+    });
+  });
+});
+
+describe("MCP", () => {
+  it("rejects unknown bearer tokens", async () => {
+    const r = await mcp("vz_nope", "list_boards", {});
+    expect(r.status).toBe(401);
+  });
+
+  it("leaves diagram layout to vizo-mcp: direct clients get no draw_diagram", async () => {
+    const alice = await login("carol");
+    const { token } = await (await fetchApp("/api/tokens", json(alice, { name: "t" }))).json<any>();
+    const created = JSON.parse((await mcp(token, "create_board", { title: "MCP test" })).body.result.content[0].text);
+    const spec = { kind: "flowchart", nodes: [{ id: "a", label: "A" }], edges: [] };
+
+    expect(JSON.stringify((await mcp(token, "draw_diagram", { boardId: created.boardId, spec })).body)).toMatch(/not found/i);
+    // The proxy lists it but handles it itself; reaching the server means an outdated proxy.
+    const viaProxy = (await mcp(token, "draw_diagram", { boardId: created.boardId, spec }, { "X-Vizo-Proxy": String(LAYOUT_VERSION) })).body.result;
+    expect(viaProxy.isError).toBe(true);
+    expect(viaProxy.content[0].text).toContain("vizo-mcp does it on your machine");
+
+    const summary = JSON.parse((await mcp(token, "get_board", { boardId: created.url })).body.result.content[0].text);
+    expect(summary.diagrams).toHaveLength(0);
+
+    // another user's token cannot touch the board
+    const dave = await login("dave");
+    const { token: t2 } = await (await fetchApp("/api/tokens", json(dave, { name: "t" }))).json<any>();
+    const denied = await mcp(t2, "get_board", { boardId: created.boardId });
+    expect(denied.body.result.isError).toBe(true);
+  });
+});
+
+describe("proxy-side layout (put_diagram_elements)", () => {
+  const spec: DiagramSpec = {
+    kind: "flowchart",
+    title: "Local",
+    nodes: [
+      { id: "a", label: "Start", shape: "terminal" },
+      { id: "b", label: "Work" },
+    ],
+    edges: [{ from: "a", to: "b" }],
+  } as DiagramSpec;
+  const proxy = { "X-Vizo-Proxy": String(LAYOUT_VERSION) };
+  const result = (r: Awaited<ReturnType<typeof mcp>>) => r.body.result;
+
+  it("is hidden from direct HTTP clients", async () => {
+    const alice = await login("erin");
+    const { token } = await (await fetchApp("/api/tokens", json(alice, { name: "t" }))).json<any>();
+    const r = await mcp(token, "put_diagram_elements", {});
+    expect(JSON.stringify(r.body)).toMatch(/not found/i);
+  });
+
+  it("stores locally rendered diagrams and refuses a mismatched layout version", async () => {
+    const alice = await login("frank");
+    const { token } = await (await fetchApp("/api/tokens", json(alice, { name: "t" }))).json<any>();
+    const { boardId } = JSON.parse(result(await mcp(token, "create_board", { title: "Proxy" })).content[0].text);
+    const local = await renderDiagram(spec, { diagramId: "d-local01" });
+    const put = (over: Record<string, unknown>) =>
+      mcp(token, "put_diagram_elements", { boardId, mode: "draw", layoutVersion: LAYOUT_VERSION, diagramId: "d-local01", spec, elements: local.elements, ...over }, proxy);
+
+    const bad = result(await put({ spec: { kind: "flowchart", nodes: [{ id: "a", label: "A" }], edges: [{ from: "a", to: "zz" }] } }));
+    expect(bad.isError).toBe(true);
+    expect(bad.content[0].text).toContain("unknown node 'zz'");
+
+    const stale = result(await put({ layoutVersion: MIN_LAYOUT_VERSION - 1 }));
+    expect(stale.isError).toBe(true);
+    expect(stale.content[0].text).toContain("Layout version mismatch");
+    expect(stale.content[0].text).toContain("out of date");
+    const newer = result(await put({ layoutVersion: LAYOUT_VERSION + 1 }));
+    expect(newer.content[0].text).toContain("newer than this server");
+
+    const foreign = result(await put({ elements: [{ ...local.elements[0], id: "other.n.a" }, ...local.elements.slice(1)] }));
+    expect(foreign.isError).toBe(true);
+    expect(foreign.content[0].text).toContain("must start with 'd-local01.'");
+
+    let summary = JSON.parse(result(await mcp(token, "get_board", { boardId })).content[0].text);
+    expect(summary.diagrams).toHaveLength(0); // nothing drawn by refused calls
+
+    const ok = result(await put({}));
+    expect(ok.isError).toBeFalsy();
+    const drawn = JSON.parse(ok.content[0].text);
+    expect(drawn.diagramId).toBe("d-local01");
+    expect(result(await put({})).content[0].text).toContain("already exists");
+
+    summary = JSON.parse(result(await mcp(token, "get_board", { boardId })).content[0].text);
+    expect(summary.diagrams).toHaveLength(1);
+    expect(summary.diagrams[0].bounds.x).toBe(drawn.bounds.x);
+
+    const smaller = { ...spec, nodes: spec.kind === "flowchart" ? spec.nodes.slice(0, 1) : [], edges: [] } as DiagramSpec;
+    const re = await renderDiagram(smaller, { diagramId: "d-local01" });
+    const upd = JSON.parse(result(await put({ mode: "update", spec: smaller, elements: re.elements })).content[0].text);
+    expect(upd.removed).toBeGreaterThan(0);
+    const spec2 = JSON.parse(result(await mcp(token, "get_diagram", { boardId, diagramId: "d-local01" })).content[0].text).spec;
+    expect(spec2.nodes).toHaveLength(1);
+  });
+});
+
+describe("proxy-side export (get_board_scene)", () => {
+  it("is hidden from direct HTTP clients and returns the raw scene to the proxy", async () => {
+    const alice = await login("grace");
+    const { token } = await (await fetchApp("/api/tokens", json(alice, { name: "t" }))).json<any>();
+    const result = (r: Awaited<ReturnType<typeof mcp>>) => r.body.result;
+    const { boardId } = JSON.parse(result(await mcp(token, "create_board", { title: "Scene" })).content[0].text);
+    const spec = { kind: "flowchart", title: "S", nodes: [{ id: "a", label: "A" }], edges: [] } as DiagramSpec;
+    const diagramId = "d-scene01";
+    const local = await renderDiagram(spec, { diagramId });
+    const put = { boardId, mode: "draw", layoutVersion: LAYOUT_VERSION, diagramId, spec, elements: local.elements };
+    expect(result(await mcp(token, "put_diagram_elements", put, { "X-Vizo-Proxy": String(LAYOUT_VERSION) })).isError).toBeFalsy();
+
+    expect(JSON.stringify((await mcp(token, "get_board_scene", { boardId })).body)).toMatch(/not found/i);
+
+    const r = result(await mcp(token, "get_board_scene", { boardId }, { "X-Vizo-Proxy": String(LAYOUT_VERSION) }));
+    expect(r.isError).toBeFalsy();
+    const scene = JSON.parse(r.content[0].text);
+    expect(scene.title).toBe("Scene");
+    expect(scene.files).toEqual([]);
+    expect(scene.diagrams).toEqual([{ id: diagramId, frameElementId: `${diagramId}.frame` }]);
+    expect(scene.elements.some((e: any) => e.id === `${diagramId}.frame` && e.type === "frame")).toBe(true);
+  });
+});
+
+describe("images", () => {
+  const be32 = (n: number) => [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
+  /** A PNG header claiming 200×100: enough for the server, which only sniffs the type and size. */
+  const png = bytesToDataURL(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, ...be32(200), ...be32(100), 8, 6, 0, 0, 0]), "image/png");
+  const result = (r: Awaited<ReturnType<typeof mcp>>) => r.body.result;
+  const proxy = { "X-Vizo-Proxy": String(LAYOUT_VERSION) };
+
+  it("add_image uploads and places an image, and diagram nodes can show it", async () => {
+    const alice = await login("heidi");
+    const { token } = await (await fetchApp("/api/tokens", json(alice, { name: "t" }))).json<any>();
+    const { boardId } = JSON.parse(result(await mcp(token, "create_board", { title: "Pics" })).content[0].text);
+
+    const placed = result(await mcp(token, "add_image", { boardId, dataURL: png, x: 10, y: 20, width: 100 }));
+    expect(placed.isError).toBeFalsy();
+    const img = JSON.parse(placed.content[0].text);
+    expect(img).toMatchObject({ mimeType: "image/png", natural: { width: 200, height: 100 }, x: 10, y: 20, width: 100, height: 50 });
+    expect(img.fileId).toMatch(/^[A-Za-z0-9]{40}$/); // random: the Worker doesn't spend CPU hashing
+
+    const again = JSON.parse(result(await mcp(token, "add_image", { boardId, dataURL: png, place: false })).content[0].text);
+    expect(again).toMatchObject({ mimeType: "image/png", width: 200, height: 100 });
+
+    const summary = JSON.parse(result(await mcp(token, "get_board", { boardId })).content[0].text);
+    expect(summary.items).toEqual([{ id: img.id, type: "image", fileId: img.fileId, x: 10, y: 20, w: 100, h: 50 }]);
+
+    // Older proxies get the images inline; current ones get references and download them with their token.
+    const inline = JSON.parse(result(await mcp(token, "get_board_scene", { boardId }, proxy)).content[0].text);
+    expect(inline.files).toEqual([{ id: img.fileId, mimeType: "image/png", dataURL: png }]);
+    const refs = JSON.parse(result(await mcp(token, "get_board_scene", { boardId, fileRefs: true }, proxy)).content[0].text);
+    expect(refs.files).toEqual([{ id: img.fileId, mimeType: "image/png" }]);
+    const dl = await fetchApp(`/api/boards/${boardId}/files/${img.fileId}`, { headers: { Authorization: `Bearer ${token}` } });
+    expect(dl.status).toBe(200);
+    expect(bytesToDataURL(new Uint8Array(await dl.arrayBuffer()), "image/png")).toBe(png);
+    expect((await fetchApp(`/api/boards/${boardId}/files/${img.fileId}`, { headers: { Authorization: "Bearer vz_wrong" } })).status).toBe(401);
+
+    const big = result(await mcp(token, "add_image", { boardId, dataURL: `data:image/png;base64,${"A".repeat(1_500_000)}` }));
+    expect(big.isError).toBe(true);
+  });
+
+  it("refuses things that aren't images", async () => {
+    const alice = await login("ivan");
+    const { token } = await (await fetchApp("/api/tokens", json(alice, { name: "t" }))).json<any>();
+    const { boardId } = JSON.parse(result(await mcp(token, "create_board", { title: "Bad" })).content[0].text);
+    const text = async (args: object) => (await mcp(token, "add_image", { boardId, ...args })).body.result;
+    expect((await text({})).content[0].text).toContain("exactly one of url, dataURL or fileId");
+    expect((await text({ dataURL: "hello" })).content[0].text).toContain("dataURL must look like");
+    expect((await text({ dataURL: "data:image/png;base64,aGVsbG8=" })).content[0].text).toContain("Not a supported image");
+    expect((await text({ url: "ftp://x/y.png" })).content[0].text).toContain("http(s)");
+  });
+
+  it("gives the proxy image sizes and checks the images in locally rendered diagrams", async () => {
+    const alice = await login("judy");
+    const { token } = await (await fetchApp("/api/tokens", json(alice, { name: "t" }))).json<any>();
+    const { boardId } = JSON.parse(result(await mcp(token, "create_board", { title: "Local pics" })).content[0].text);
+    const { fileId } = JSON.parse(result(await mcp(token, "add_image", { boardId, dataURL: png, place: false })).content[0].text);
+
+    expect(JSON.stringify((await mcp(token, "get_image_sizes", { boardId, fileIds: [fileId] })).body)).toMatch(/not found/i);
+    const sizes = JSON.parse(result(await mcp(token, "get_image_sizes", { boardId, fileIds: [fileId, "nope"] }, proxy)).content[0].text);
+    expect(sizes).toEqual([{ id: fileId, mimeType: "image/png", width: 200, height: 100 }]);
+
+    const spec = { kind: "flowchart", nodes: [{ id: "a", label: "A", image: fileId }], edges: [] } as DiagramSpec;
+    const local = await renderDiagram(spec, { diagramId: "d-pics01", images: { [fileId]: sizes[0] } });
+    const foreign = local.elements.map((e) => (e.type === "image" ? { ...e, fileId: "nope" } : e));
+    const bad = (await mcp(token, "put_diagram_elements", { boardId, mode: "draw", layoutVersion: LAYOUT_VERSION, diagramId: "d-pics01", spec, elements: foreign }, proxy)).body.result;
+    expect(bad.isError).toBe(true);
+    expect(bad.content[0].text).toContain("Images not on this board: nope");
+    const ok = (await mcp(token, "put_diagram_elements", { boardId, mode: "draw", layoutVersion: LAYOUT_VERSION, diagramId: "d-pics01", spec, elements: local.elements }, proxy)).body.result;
+    expect(ok.isError).toBeFalsy();
+    expect(ok.content).toHaveLength(1);
+
+    // Older proxies still draw, with a note saying what of the spec they left out, if anything.
+    const put = async (layoutVersion: number, diagramId: string, node: Record<string, unknown>) => {
+      const old = await renderDiagram({ kind: "flowchart", nodes: [{ id: "a", label: "A" }], edges: [] } as DiagramSpec, { diagramId });
+      const spec = { kind: "flowchart", nodes: [{ id: "a", label: "A", ...node }], edges: [] };
+      return (await mcp(token, "put_diagram_elements", { boardId, mode: "draw", layoutVersion, diagramId, spec, elements: old.elements }, proxy)).body.result;
+    };
+    const v1 = await put(1, "d-old001", { image: fileId });
+    expect(v1.isError).toBeFalsy();
+    expect(v1.content[1].text).toContain("node images were not drawn");
+    const v2 = await put(2, "d-old002", { image: fileId, imagePlacement: "beside" });
+    expect(v2.content[1].text).toContain('imagePlacement "beside" were drawn inside their nodes');
+    expect((await put(2, "d-old003", {})).content).toHaveLength(1);
+  });
+});
+
+describe("closed testing", () => {
+  it("lets only testers create accounts when SIGNUPS is invite", () => {
+    const env = { SIGNUPS: "invite", TESTER_EMAILS: " Ann@Example.com, bob@example.com " };
+    expect(mayJoin(env, "ann@example.com")).toBe(true);
+    expect(mayJoin(env, "BOB@example.com")).toBe(true);
+    expect(mayJoin(env, "eve@example.com")).toBe(false);
+    expect(mayJoin({ SIGNUPS: "invite" }, "ann@example.com")).toBe(false);
+    expect(mayJoin({ SIGNUPS: "open" }, "eve@example.com")).toBe(true);
+    expect(mayJoin({}, "eve@example.com")).toBe(true);
+  });
+});

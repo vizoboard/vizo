@@ -1,0 +1,41 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "vizo",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "routes": [
+    { "pattern": "vizo.appricot.co.uk", "custom_domain": true },
+    { "pattern": "vizo.twinkle.hk", "custom_domain": true },
+    { "pattern": "vizo.bothub.fun", "custom_domain": true }
+  ],
+  "assets": {
+    "directory": "../web/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/", "/app", "/app/*", "/b/*", "/login", "/settings", "/api/*", "/auth/*", "/mcp", "/mcp/*", "/authorize", "/token", "/register", "/.well-known/*"]
+  },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "vizo", "database_id": "370966a3-eabd-4119-a009-e1fc4b30f1de", "migrations_dir": "migrations" }
+  ],
+  // KV namespace "vizo-oauth"; @cloudflare/workers-oauth-provider requires the binding name OAUTH_KV.
+  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "abc3f5fd469f4a61bb0a9d141aa84096" }],
+  // Board images, keyed boards/<boardId>/<fileId>. Create with: wrangler r2 bucket create vizo-files
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "vizo-files" }],
+  "durable_objects": {
+    "bindings": [{ "name": "BOARD_ROOM", "class_name": "BoardRoom" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BoardRoom"] }],
+  "observability": { "enabled": true },
+  "vars": {
+    // Public origin(s), comma-separated, first = primary (pages on the others redirect to it); each is its own MCP OAuth resource id. Override in .dev.vars locally.
+    "PUBLIC_URL": "https://vizo.appricot.co.uk,https://vizo.twinkle.hk,https://vizo.bothub.fun",
+    // "invite" = closed testing: only existing users and the emails in the TESTER_EMAILS secret can sign in.
+    // "open" (or unset) lets anyone with a Google account create an account.
+    "SIGNUPS": "invite",
+    // Comma-separated custom hostnames allowed to reach /mcp (workers.dev + localhost are allowed by default).
+    "ALLOWED_HOSTNAMES": "vizo.twinkle.hk,vizo.bothub.fun,vizo.appricot.co.uk"
+  }
+  // Secrets: wrangler secret put GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET (and TESTER_EMAILS, comma-separated, when SIGNUPS is "invite")
+  // Local dev: put them (or DEV_LOGIN="true") in .dev.vars
+}
