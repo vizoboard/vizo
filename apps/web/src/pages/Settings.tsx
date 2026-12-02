@@ -109,7 +109,8 @@ export function Settings({ me }: { me: Me }) {
         <pre className="code">Create a Vizo board and explain the architecture of this repo with a component diagram, then a sequence diagram of the main request flow.</pre>
         <p className="muted small">Signed in as {me.email}. Agents act with your permissions.</p>
         <p className="muted small">
-          Vizo is built on Excalidraw and other open-source software: <a href="/third-party-notices.txt">licenses</a>.
+          Vizo is open source under the AGPL: <a href="https://github.com/vizoboard/vizo" rel="noopener">source code</a>. It is built on
+          Excalidraw and other open-source software: <a href="/third-party-notices.txt">licenses</a>.
         </p>
       </main>
     </div>

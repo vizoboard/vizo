@@ -19,7 +19,7 @@ export function Login() {
         <p className="muted">A collaborative whiteboard where you and your AI agents draw diagrams together.</p>
         {closed && (
           <p className="notice-box">
-            Vizo is in closed testing, and that Google account isn't on the tester list yet. You can <a href="/#open-source">host Vizo yourself</a> today.
+            Vizo is in closed testing, and that Google account isn't on the tester list yet. Vizo is open source, so you can <a href="https://github.com/vizoboard/vizo#self-hosting" rel="noopener">host it yourself</a> today.
           </p>
         )}
         {cfg?.google !== false && (
