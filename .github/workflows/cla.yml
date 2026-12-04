@@ -1,0 +1,83 @@
+# Checks that everyone who authored a pull request's commits has accepted CLA.md by commenting the
+# sentence in CONTRIBUTING.md on one of their pull requests. Sets a "CLA" commit status on the
+# pull request's head. It never checks out or runs the pull request's code, which is what makes
+# pull_request_target (needed to comment on and set statuses for pull requests from forks) safe.
+name: CLA
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+  issue_comment:
+    types: [created]
+
+permissions:
+  pull-requests: write
+  issues: write
+  statuses: write
+
+jobs:
+  cla:
+    if: github.event_name == 'pull_request_target' || (github.event.issue.pull_request && (contains(github.event.comment.body, 'I have read the Vizo CLA') || github.event.comment.body == 'recheck'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const PHRASE = "I have read the Vizo CLA and I agree to it";
+            const EXEMPT = new Set(["krizpoon"]);
+            const { owner, repo } = context.repo;
+            const number = context.payload.pull_request?.number ?? context.payload.issue.number;
+            const pr = (await github.rest.pulls.get({ owner, repo, pull_number: number })).data;
+
+            // Everyone who authored a commit, by GitHub login; commits not linked to an account can't be checked.
+            const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number: number });
+            const authors = new Set();
+            const unlinked = new Set();
+            for (const c of commits) {
+              if (c.author?.login) authors.add(c.author.login);
+              else unlinked.add(c.commit.author?.name ?? "unknown");
+            }
+            authors.add(pr.user.login);
+
+            const signs = (body) => (body ?? "").replace(/\s+/g, " ").includes(PHRASE);
+            async function signed(login) {
+              if (EXEMPT.has(login) || login.endsWith("[bot]")) return true;
+              // This pull request first, then any other pull request they commented the sentence on.
+              const here = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: number });
+              if (here.some((c) => c.user?.login === login && signs(c.body))) return true;
+              const found = await github.rest.search.issuesAndPullRequests({ q: `repo:${owner}/${repo} is:pr commenter:${login} "I have read the Vizo CLA"`, per_page: 20 });
+              for (const item of found.data.items) {
+                if (item.number === number) continue;
+                const cs = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: item.number });
+                if (cs.some((c) => c.user?.login === login && signs(c.body))) return true;
+              }
+              return false;
+            }
+
+            const missing = [];
+            for (const login of authors) if (!(await signed(login))) missing.push(login);
+            const ok = missing.length === 0 && unlinked.size === 0;
+
+            await github.rest.repos.createCommitStatus({
+              owner, repo, sha: pr.head.sha, context: "CLA",
+              state: ok ? "success" : "failure",
+              description: ok ? "All commit authors have accepted the CLA" : `Waiting for: ${[...missing, ...unlinked].join(", ")}`.slice(0, 140),
+              target_url: `https://github.com/${owner}/${repo}/blob/main/CONTRIBUTING.md#contributor-license-agreement`,
+            });
+            if (ok) return;
+
+            // Ask once per pull request.
+            const MARK = "<!-- vizo-cla -->";
+            const existing = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: number });
+            if (existing.some((c) => c.body?.includes(MARK))) return;
+            const body = [
+              MARK,
+              "Thanks for the pull request! Before it can be merged, everyone who authored its commits needs to accept the [Vizo Contributor License Agreement](https://github.com/" + owner + "/" + repo + "/blob/main/CLA.md). You keep the copyright in your work.",
+              "",
+              "To accept it, comment on this pull request with exactly:",
+              "",
+              "> " + PHRASE + ".",
+            ];
+            if (missing.length) body.push("", "Still needed from: " + missing.map((l) => "@" + l).join(", "));
+            if (unlinked.size) body.push("", "Some commits aren't linked to a GitHub account (" + [...unlinked].join(", ") + "). Add that email to your GitHub account, or rewrite those commits with one that is.");
+            await github.rest.issues.createComment({ owner, repo, issue_number: number, body: body.join("\n") });

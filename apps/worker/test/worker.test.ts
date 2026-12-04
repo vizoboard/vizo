@@ -443,3 +443,59 @@ describe("closed testing", () => {
     expect(mayJoin({}, "eve@example.com")).toBe(true);
   });
 });
+
+describe("account deletion", () => {
+  it("deletes owned boards, tokens and sessions but leaves other people's boards", async () => {
+    const carol = await login("carol");
+    const dave = await login("dave");
+    const me = await (await fetchApp("/api/me", { headers: { Cookie: carol } })).json<any>();
+    const own = await Promise.all(
+      Array.from({ length: 12 }, (_, i) => fetchApp("/api/boards", json(carol, { title: `C${i}` })).then((r) => r.json<any>())),
+    );
+    const theirs = await (await fetchApp("/api/boards", json(dave, { title: "D" }))).json<any>();
+    await env.DB.prepare("INSERT INTO board_members (board_id, user_id, role, created_at) VALUES (?, ?, 'editor', 0)").bind(theirs.id, me.id).run();
+    await fetchApp("/api/tokens", json(carol, { name: "t" }));
+
+    expect((await fetchApp("/api/me", json(carol, { confirm: "nope" }, "DELETE"))).status).toBe(400);
+    let r = await (await fetchApp("/api/me", json(carol, { confirm: me.email.toUpperCase() }, "DELETE"))).json<any>();
+    expect(r.done).toBe(false); // 12 boards: two requests
+    r = await fetchApp("/api/me", json(carol, { confirm: me.email }, "DELETE"));
+    expect((await r.json()).done).toBe(true);
+    expect(r.headers.get("Set-Cookie")).toContain("vizo_session=;");
+
+    expect((await fetchApp("/api/me", { headers: { Cookie: carol } })).status).toBe(401);
+    for (const t of ["boards", "sessions", "api_tokens", "board_members"]) {
+      const col = t === "boards" ? "owner_id" : "user_id";
+      const n = await env.DB.prepare(`SELECT count(*) AS n FROM ${t} WHERE ${col} = ?`).bind(me.id).first<{ n: number }>();
+      expect(n!.n, t).toBe(0);
+    }
+    expect(await env.DB.prepare("SELECT id FROM users WHERE id = ?").bind(me.id).first()).toBeNull();
+    expect((await fetchApp(`/api/boards/${own[0].id}`, { headers: { Cookie: dave } })).status).toBe(404);
+    expect((await fetchApp(`/api/boards/${theirs.id}`, { headers: { Cookie: dave } })).status).toBe(200);
+  });
+
+  it("lists no agents for a new user", async () => {
+    const erin = await login("erin");
+    expect(await (await fetchApp("/api/agents", { headers: { Cookie: erin } })).json()).toEqual([]);
+  });
+});
+
+describe("export and import", () => {
+  it("reads a board's live elements and replaces them with an imported scene", async () => {
+    const fay = await login("fay");
+    const src = await (await fetchApp("/api/boards", json(fay, { title: "Src" }))).json<any>();
+    const els = [
+      { id: "r1", type: "rectangle", x: 0, y: 0, width: 10, height: 10, version: 3, versionNonce: 1, index: "a0" },
+      { id: "t1", type: "text", x: 0, y: 20, width: 10, height: 10, version: 1, versionNonce: 1, index: "a1", text: "hi" },
+      { id: "gone", type: "rectangle", x: 0, y: 0, width: 1, height: 1, version: 1, versionNonce: 1, isDeleted: true },
+    ];
+    const put = await fetchApp(`/api/boards/${src.id}/elements`, { ...json(fay, els, "PUT") });
+    expect(await put.json()).toEqual({ ok: true, count: 2 });
+    const back = await (await fetchApp(`/api/boards/${src.id}/elements`, { headers: { Cookie: fay } })).json<any[]>();
+    expect(back.map((e) => e.id).sort()).toEqual(["r1", "t1"]);
+    expect(back.find((e) => e.id === "t1").text).toBe("hi");
+
+    expect((await fetchApp(`/api/boards/${src.id}/elements`, json(fay, { not: "an array" }, "PUT"))).status).toBe(400);
+    expect((await fetchApp(`/api/boards/${src.id}/elements`)).status).toBe(401);
+  });
+});

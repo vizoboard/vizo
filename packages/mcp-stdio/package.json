@@ -1,6 +1,6 @@
 {
   "name": "vizo-mcp",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "stdio MCP proxy for a Vizo whiteboard server",
   "license": "MIT",
   "repository": {

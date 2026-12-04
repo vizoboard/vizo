@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, fmtTime, navigate, type BoardInfo, type Me } from "../lib/api";
 import { Header } from "../components/Header";
+import { downloadAll, importFiles } from "../lib/backup";
 
 export function Dashboard({ me }: { me: Me }) {
   const [boards, setBoards] = useState<BoardInfo[] | null>(null);
@@ -20,6 +21,33 @@ export function Dashboard({ me }: { me: Me }) {
     await api(`/api/boards/${b.id}`, { method: "PATCH", json: { title } });
     load();
   };
+  /** "Download all" / "Import" progress or result; null when idle. */
+  const [status, setStatus] = useState<{ text: string; busy: boolean; error?: boolean } | null>(null);
+  const picker = useRef<HTMLInputElement>(null);
+  const run = async (work: (progress: (text: string) => void) => Promise<string>) => {
+    const progress = (text: string) => setStatus({ text, busy: true });
+    try {
+      setStatus({ text: await work(progress), busy: false });
+    } catch (e) {
+      setStatus({ text: e instanceof Error ? e.message : String(e), busy: false, error: true });
+    }
+  };
+  const exportAll = () =>
+    run(async (progress) => {
+      await downloadAll(boards ?? [], progress);
+      return `Downloaded ${boards!.length} board${boards!.length === 1 ? "" : "s"}.`;
+    });
+  const importChosen = (files: File[]) =>
+    run(async (progress) => {
+      try {
+        const n = await importFiles(files, progress);
+        return `Imported ${n} board${n === 1 ? "" : "s"}.`;
+      } finally {
+        load();
+      }
+    });
+  const busy = !!status?.busy;
+
   const remove = async (b: BoardInfo) => {
     if (!confirm(`Delete "${b.title}" permanently?`)) return;
     await api(`/api/boards/${b.id}`, { method: "DELETE" });
@@ -32,10 +60,40 @@ export function Dashboard({ me }: { me: Me }) {
       <main className="container">
         <div className="row between">
           <h1>Your boards</h1>
-          <button className="btn primary" onClick={create}>
-            + New board
-          </button>
+          <div className="row gap-sm">
+            <button className="btn" onClick={exportAll} disabled={busy || !boards?.length} title="A zip of .excalidraw files, images included">
+              Download all
+            </button>
+            <button className="btn" onClick={() => picker.current?.click()} disabled={busy} title=".excalidraw files, or a zip from Download all">
+              Import…
+            </button>
+            <input
+              ref={picker}
+              type="file"
+              accept=".excalidraw,.json,.zip,application/zip,application/json"
+              multiple
+              hidden
+              onChange={(e) => {
+                const files = [...(e.target.files ?? [])];
+                e.target.value = "";
+                if (files.length) importChosen(files);
+              }}
+            />
+            <button className="btn primary" onClick={create}>
+              + New board
+            </button>
+          </div>
         </div>
+        {status && (
+          <p className={`status-line${status.error ? " error" : ""}`} role="status">
+            {status.text}
+            {!status.busy && (
+              <button className="link" onClick={() => setStatus(null)} aria-label="Dismiss">
+                ✕
+              </button>
+            )}
+          </p>
+        )}
         {boards === null && <p className="muted">Loading…</p>}
         {boards?.length === 0 && (
           <div className="empty">

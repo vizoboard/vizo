@@ -541,6 +541,29 @@ export class BoardRoom extends DurableObject<Env> {
     this.applyServerElements([...elements.map((e) => ({ ...e, isDeleted: false })), ...del], actor);
   }
 
+  /** Live elements as a JSON array, joined from the stored JSON without parsing it (for "Download all"). */
+  sceneJson(): string {
+    const rows = this.sql.exec<{ json: string }>("SELECT json FROM elements WHERE is_deleted = 0 ORDER BY idx").toArray();
+    return `[${rows.map((r) => r.json).join(",")}]`;
+  }
+
+  /**
+   * Replaces the scene with the elements of an imported .excalidraw file (a JSON array). Parsed
+   * here rather than in the Worker, whose CPU budget is much smaller. Returns how many were kept.
+   */
+  importScene(json: string, actor: Actor): number {
+    const parsed: unknown = JSON.parse(json);
+    if (!Array.isArray(parsed)) throw new Error("expected an array of elements");
+    const elements = parsed.filter(
+      (e): e is El => !!e && typeof e === "object" && typeof e.id === "string" && typeof e.type === "string" && !e.isDeleted,
+    );
+    this.restore(
+      elements.map((e) => ({ ...e, version: typeof e.version === "number" ? e.version : 1 })),
+      actor,
+    );
+    return elements.length;
+  }
+
   /** Called when the board is deleted. */
   async destroy(boardId: string) {
     for (const ws of this.ctx.getWebSockets()) ws.close(4004, "board deleted");

@@ -3,6 +3,13 @@ import { api, fmtTime, type Me } from "../lib/api";
 import { Header } from "../components/Header";
 import { CopyField } from "../components/Dialogs";
 
+interface Agent {
+  id: string;
+  client: string;
+  created_at: number;
+  expires_at: number | null;
+}
+
 interface Token {
   id: string;
   name: string;
@@ -13,7 +20,11 @@ interface Token {
 export function Settings({ me }: { me: Me }) {
   const [tokens, setTokens] = useState<Token[]>([]);
   const [fresh, setFresh] = useState<string | null>(null);
-  const load = () => api<Token[]>("/api/tokens").then(setTokens);
+  const [agents, setAgents] = useState<Agent[]>([]);
+  const load = () => {
+    api<Token[]>("/api/tokens").then(setTokens);
+    api<Agent[]>("/api/agents").then(setAgents);
+  };
   useEffect(() => {
     load();
     document.title = "Connect AI agents · Vizo";
@@ -28,6 +39,11 @@ export function Settings({ me }: { me: Me }) {
   const revoke = async (id: string) => {
     if (!confirm("Revoke this token? Agents using it will stop working.")) return;
     await api(`/api/tokens/${id}`, { method: "DELETE" });
+    load();
+  };
+  const disconnect = async (id: string) => {
+    if (!confirm("Disconnect this agent? It will have to ask for access again.")) return;
+    await api(`/api/agents/${id}`, { method: "DELETE" });
     load();
   };
   const origin = location.origin;
@@ -104,6 +120,23 @@ export function Settings({ me }: { me: Me }) {
           ))}
         </div>
 
+        <h2>Connected agents</h2>
+        <p className="muted small">AI clients you allowed through Remote MCP sign-in. Access lapses after 30 days unless the agent renews it.</p>
+        <div className="list">
+          {agents.length === 0 && <p className="muted">No connected agents.</p>}
+          {agents.map((a) => (
+            <div key={a.id} className="list-item">
+              <span>
+                <b>{a.client}</b> · allowed {fmtTime(a.created_at)}
+                {a.expires_at ? ` · until ${new Date(a.expires_at).toLocaleDateString()}` : ""}
+              </span>
+              <button className="btn small danger" onClick={() => disconnect(a.id)}>
+                Disconnect
+              </button>
+            </div>
+          ))}
+        </div>
+
         <h2>Try it</h2>
         <p>Ask your agent something like:</p>
         <pre className="code">Create a Vizo board and explain the architecture of this repo with a component diagram, then a sequence diagram of the main request flow.</pre>
@@ -112,7 +145,63 @@ export function Settings({ me }: { me: Me }) {
           Vizo is open source under the AGPL: <a href="https://github.com/vizoboard/vizo" rel="noopener">source code</a>. It is built on
           Excalidraw and other open-source software: <a href="/third-party-notices.txt">licenses</a>.
         </p>
+
+        <DeleteAccount me={me} />
       </main>
     </div>
+  );
+}
+
+/** Deletes the account after the user types their email; the server deletes boards in batches until done. */
+function DeleteAccount({ me }: { me: Me }) {
+  const [open, setOpen] = useState(false);
+  const [typed, setTyped] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const matches = typed.trim().toLowerCase() === me.email.toLowerCase();
+  const remove = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      for (;;) {
+        const r = await api<{ done: boolean }>("/api/me", { method: "DELETE", json: { confirm: typed } });
+        if (r.done) break;
+      }
+      location.href = "/";
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setBusy(false);
+    }
+  };
+  return (
+    <section className="danger-zone">
+      <h2>Delete account</h2>
+      <p>
+        Deletes your account and everything you own, immediately and for good: your boards (also for everyone you shared them with), their
+        images and history, your API tokens and connected agents. You are removed from boards other people shared with you; what you drew
+        on those stays.
+      </p>
+      {!open ? (
+        <button className="btn danger" onClick={() => setOpen(true)}>
+          Delete my account…
+        </button>
+      ) : (
+        <div className="confirm-delete">
+          <label htmlFor="confirm-email">
+            Type <b>{me.email}</b> to confirm
+          </label>
+          <input id="confirm-email" autoComplete="off" value={typed} onChange={(e) => setTyped(e.target.value)} disabled={busy} />
+          {error && <p className="error">{error}</p>}
+          <div className="row">
+            <button className="btn" onClick={() => setOpen(false)} disabled={busy}>
+              Cancel
+            </button>
+            <button className="btn danger-solid" onClick={remove} disabled={!matches || busy}>
+              {busy ? "Deleting…" : "Delete account and boards"}
+            </button>
+          </div>
+        </div>
+      )}
+    </section>
   );
 }

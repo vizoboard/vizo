@@ -26,6 +26,8 @@
     "bindings": [{ "name": "BOARD_ROOM", "class_name": "BoardRoom" }]
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BoardRoom"] }],
+  // Daily cleanup of expired sessions and agent grants (the scheduled handler in src/index.ts).
+  "triggers": { "crons": ["17 4 * * *"] },
   "observability": { "enabled": true },
   "vars": {
     // Public origin(s), comma-separated, first = primary (pages on the others redirect to it); each is its own MCP OAuth resource id. Override in .dev.vars locally.

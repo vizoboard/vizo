@@ -203,3 +203,18 @@ button.bh-title:hover .bh-pencil, button.bh-title:focus-visible .bh-pencil { opa
   margin: 0 0.25rem 0 0;
   background-color: var(--default-border-color);
 }
+
+.danger-zone { margin-top: 40px; padding: 4px 18px 18px; border: 1px solid #ffc9c9; border-radius: 12px; }
+.danger-zone h2 { color: #c92a2a; }
+.confirm-delete { display: grid; gap: 8px; max-width: 440px; }
+.confirm-delete input { padding: 8px 10px; border: 1px solid #ced4da; border-radius: 8px; font: inherit; font-size: 14px; }
+.confirm-delete .row { gap: 8px; }
+.confirm-delete .error { color: #c92a2a; margin: 0; }
+.btn.danger-solid { background: #e03131; border-color: #e03131; color: #fff; }
+.btn.danger-solid:hover { background: #c92a2a; }
+.btn.danger-solid:disabled, .btn:disabled { opacity: 0.5; cursor: default; }
+
+.row.gap-sm { gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.status-line { display: flex; gap: 10px; align-items: center; background: var(--accent-soft, #f3f0ff); border-radius: 8px; padding: 8px 12px; font-size: 14px; }
+.status-line.error { background: #fff5f5; }
+.status-line .link { background: none; border: 0; cursor: pointer; color: inherit; opacity: 0.6; margin-left: auto; }

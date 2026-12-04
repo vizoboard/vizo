@@ -84,4 +84,10 @@ export default {
     const host = url.host;
     return (providers.get(host) ?? primary).fetch(request, env, ctx);
   },
+
+  /** Daily cleanup (triggers.crons): expired sign-in sessions, and expired or orphaned agent grants and tokens in KV. */
+  async scheduled(_event: ScheduledController, env: Env) {
+    await env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(Date.now()).run();
+    await primary.purgeExpiredData(env);
+  },
 } satisfies ExportedHandler<Env>;

@@ -1,6 +1,7 @@
 import { Hono, type Context } from "hono";
 import type { OAuthHelpers } from "@cloudflare/workers-oauth-provider";
-import { devLogin, googleCallback, googleLogin, loadUser, logout, type AppEnv } from "./auth";
+import { deleteCookie } from "hono/cookie";
+import { devLogin, googleCallback, googleLogin, loadUser, logout, SESSION_COOKIE, type AppEnv } from "./auth";
 import { createBoard, getBoard, listBoards, newId, now, randomToken, resolveRole, sha256, userForApiToken, type Role } from "./db";
 import type { Actor, BoardRoom } from "./room";
 import { gunzipJson } from "./gzip";
@@ -50,7 +51,7 @@ async function boardAccess(c: Ctx, need: Role) {
 
 /** Promise-returning view of BoardRoom's RPC surface (avoids deep RPC type instantiation). */
 export type RoomApi = {
-  [K in "getElements" | "applyServerElements" | "deleteElements" | "putDiagram" | "getDiagram" | "listDiagrams" | "deleteDiagram" | "getSelections" | "agentPresence" | "renamed" | "indexFile" | "hasFiles" | "imageSizes" | "fileTypes" | "migrateFiles" | "restore" | "destroy"]: (
+  [K in "getElements" | "applyServerElements" | "deleteElements" | "putDiagram" | "getDiagram" | "listDiagrams" | "deleteDiagram" | "getSelections" | "agentPresence" | "renamed" | "indexFile" | "hasFiles" | "imageSizes" | "fileTypes" | "migrateFiles" | "restore" | "sceneJson" | "importScene" | "destroy"]: (
     ...args: Parameters<BoardRoom[K]>
   ) => Promise<Awaited<ReturnType<BoardRoom[K]>>>;
 } & { fetch(req: Request): Promise<Response> };
@@ -98,15 +99,20 @@ app.patch("/api/boards/:id", async (c) => {
   return c.json({ ok: true, title: t });
 });
 
+/** Deletes a board for good: its D1 rows, then its Durable Object (scene, history meta) and its images in R2. */
+async function deleteBoard(env: Env, id: string) {
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM board_snapshots WHERE board_id = ?").bind(id),
+    env.DB.prepare("DELETE FROM share_links WHERE board_id = ?").bind(id),
+    env.DB.prepare("DELETE FROM board_members WHERE board_id = ?").bind(id),
+    env.DB.prepare("DELETE FROM boards WHERE id = ?").bind(id),
+  ]);
+  await roomStub(env, id).destroy(id);
+}
+
 app.delete("/api/boards/:id", async (c) => {
   const { id } = await boardAccess(c, "owner");
-  await c.env.DB.batch([
-    c.env.DB.prepare("DELETE FROM board_snapshots WHERE board_id = ?").bind(id),
-    c.env.DB.prepare("DELETE FROM share_links WHERE board_id = ?").bind(id),
-    c.env.DB.prepare("DELETE FROM board_members WHERE board_id = ?").bind(id),
-    c.env.DB.prepare("DELETE FROM boards WHERE id = ?").bind(id),
-  ]);
-  await roomStub(c.env, id).destroy(id);
+  await deleteBoard(c.env, id);
   return c.json({ ok: true });
 });
 
@@ -191,6 +197,30 @@ app.get("/api/boards/:id/ws", async (c) => {
   return roomStub(c.env, id).fetch(new Request(c.req.raw.url, { headers }));
 });
 
+// ------------------------------------------------------------------ export / import
+/** Largest .excalidraw scene (elements only; images go through the files route) an import accepts. */
+const MAX_SCENE_BYTES = 25_000_000;
+
+/** The board's live elements, for "Download all". Images are fetched from the files route. */
+app.get("/api/boards/:id/elements", async (c) => {
+  const { id } = await boardAccess(c, "viewer");
+  return c.body(await roomStub(c.env, id).sceneJson(), 200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+});
+
+/** Replaces the scene with imported elements (upload the images first). The Durable Object parses them. */
+app.put("/api/boards/:id/elements", async (c) => {
+  const { id, user } = await boardAccess(c, "editor");
+  if (Number(c.req.header("Content-Length") ?? 0) > MAX_SCENE_BYTES) throw new HttpError(413, "Scene too large (max 25 MB of elements)");
+  const text = await c.req.text();
+  if (text.length > MAX_SCENE_BYTES) throw new HttpError(413, "Scene too large (max 25 MB of elements)");
+  try {
+    const count = await roomStub(c.env, id).importScene(text, { id: user?.id ?? "anon", name: user?.name ?? "Guest", kind: "human" });
+    return c.json({ ok: true, count });
+  } catch (e) {
+    throw new HttpError(400, `Not a valid scene: ${e instanceof Error ? e.message : e}`);
+  }
+});
+
 // ------------------------------------------------------------------ share links
 app.get("/api/boards/:id/shares", async (c) => {
   const { id } = await boardAccess(c, "owner");
@@ -265,8 +295,72 @@ app.delete("/api/tokens/:tid", async (c) => {
   return c.json({ ok: true });
 });
 
-// ------------------------------------------------------------------ MCP OAuth consent
+// ------------------------------------------------------------------ connected agents (OAuth grants)
 const oauth = (c: Ctx) => (c.env as Env & { OAUTH_PROVIDER: OAuthHelpers }).OAUTH_PROVIDER;
+
+async function userGrants(c: Ctx, userId: string) {
+  const grants = [];
+  let cursor: string | undefined;
+  do {
+    const page = await oauth(c).listUserGrants(userId, { cursor });
+    grants.push(...page.items);
+    cursor = page.cursor;
+  } while (cursor);
+  return grants;
+}
+
+app.get("/api/agents", async (c) => {
+  const u = requireUser(c);
+  const grants = await userGrants(c, u.id);
+  const names = new Map<string, string>();
+  for (const id of new Set(grants.map((g) => g.clientId))) {
+    const client = await oauth(c).lookupClient(id).catch(() => null);
+    names.set(id, client?.clientName || (client?.clientUri ? new URL(client.clientUri).host : "") || "Unnamed app");
+  }
+  // The library keeps Unix seconds; the app shows milliseconds.
+  return c.json(
+    grants
+      .map((g) => ({ id: g.id, client: names.get(g.clientId)!, created_at: g.createdAt * 1000, expires_at: g.expiresAt ? g.expiresAt * 1000 : null }))
+      .sort((a, b) => b.created_at - a.created_at),
+  );
+});
+
+app.delete("/api/agents/:gid", async (c) => {
+  const u = requireUser(c);
+  await oauth(c).revokeGrant(c.req.param("gid"), u.id);
+  return c.json({ ok: true });
+});
+
+// ------------------------------------------------------------------ account deletion
+/** Boards deleted per request, so a big account stays within a request's subrequest limit. */
+const DELETE_BATCH = 10;
+
+/**
+ * Deletes the signed-in account: every board it owns (for everyone it was shared with), its place
+ * on other people's boards, its API tokens, agent grants and sessions, then the user. Boards go
+ * DELETE_BATCH at a time: the app calls again while `done` is false. Content the user drew on
+ * other people's boards stays on those boards.
+ */
+app.delete("/api/me", async (c) => {
+  const u = requireUser(c);
+  const { confirm } = await c.req.json<{ confirm?: string }>().catch(() => ({ confirm: undefined }));
+  if (confirm?.trim().toLowerCase() !== u.email.toLowerCase()) throw new HttpError(400, "Type your email address to confirm");
+  const owned = await c.env.DB.prepare("SELECT id FROM boards WHERE owner_id = ? LIMIT ?").bind(u.id, DELETE_BATCH + 1).all<{ id: string }>();
+  for (const b of owned.results.slice(0, DELETE_BATCH)) await deleteBoard(c.env, b.id);
+  if (owned.results.length > DELETE_BATCH) return c.json({ done: false });
+  for (const g of await userGrants(c, u.id)) await oauth(c).revokeGrant(g.id, u.id);
+  await c.env.DB.batch([
+    c.env.DB.prepare("DELETE FROM board_members WHERE user_id = ?").bind(u.id),
+    c.env.DB.prepare("DELETE FROM share_links WHERE created_by = ?").bind(u.id),
+    c.env.DB.prepare("DELETE FROM api_tokens WHERE user_id = ?").bind(u.id),
+    c.env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(u.id),
+    c.env.DB.prepare("DELETE FROM users WHERE id = ?").bind(u.id),
+  ]);
+  deleteCookie(c, SESSION_COOKIE, { path: "/" });
+  return c.json({ done: true });
+});
+
+// ------------------------------------------------------------------ MCP OAuth consent
 const esc = (s: string) => s.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]!);
 
 app.get("/authorize", async (c) => {
