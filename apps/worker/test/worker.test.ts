@@ -1,6 +1,6 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { bytesToDataURL, LAYOUT_VERSION, MIN_LAYOUT_VERSION, renderDiagram, type DiagramSpec } from "@vizo/diagram";
 import type { BoardRoom } from "../src/room";
 import { mayJoin } from "../src/auth";
@@ -497,5 +497,152 @@ describe("export and import", () => {
 
     expect((await fetchApp(`/api/boards/${src.id}/elements`, json(fay, { not: "an array" }, "PUT"))).status).toBe(400);
     expect((await fetchApp(`/api/boards/${src.id}/elements`)).status).toBe(401);
+  });
+});
+
+describe("billing", () => {
+  afterEach(() => vi.restoreAllMocks());
+  const me = async (cookie: string) => (await fetchApp("/api/me", { headers: { Cookie: cookie } })).json<any>();
+  const billing = async (cookie: string) => (await fetchApp("/api/billing", { headers: { Cookie: cookie } })).json<any>();
+  const endTrial = (userId: string) => env.DB.prepare("UPDATE users SET trial_ends_at = ? WHERE id = ?").bind(Date.now() - 1000, userId).run();
+
+  /** Answers the Worker's calls to api.stripe.com; records them. */
+  function mockStripe(routes: Record<string, (body: URLSearchParams, url: URL) => unknown>) {
+    const calls: { method: string; path: string; body: URLSearchParams; url: URL }[] = [];
+    const real = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input: any, init?: any) => {
+      const req = new Request(input, init);
+      const url = new URL(req.url);
+      if (url.host !== "api.stripe.com") return real(input, init);
+      const body = new URLSearchParams(req.method === "GET" ? url.search : await req.text());
+      calls.push({ method: req.method, path: url.pathname, body, url });
+      const handler = routes[`${req.method} ${url.pathname}`];
+      if (!handler) return Response.json({ error: { message: "unmocked" } }, { status: 500 });
+      return Response.json(handler(body, url));
+    });
+    return calls;
+  }
+
+  async function signed(event: unknown, secret = "whsec_test") {
+    const body = JSON.stringify(event);
+    const t = Math.floor(Date.now() / 1000);
+    const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${t}.${body}`));
+    const hex = [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    return { method: "POST", headers: { "Stripe-Signature": `t=${t},v1=${hex}`, "Content-Type": "application/json" }, body };
+  }
+
+  it("new accounts start a 14-day trial", async () => {
+    const s = await billing(await login("trial1"));
+    expect(s.status).toBe("trial");
+    expect(s.trialEndsAt).toBeGreaterThan(Date.now() + 13 * 86_400_000);
+  });
+
+  it("a lapsed owner's boards are view-only for everyone, but can be viewed, exported and deleted", async () => {
+    const owner = await login("lapsed1");
+    const guest = await login("lapsed2");
+    const { id: ownerId } = await me(owner);
+    const board = await (await fetchApp("/api/boards", json(owner, { title: "Mine" }))).json<any>();
+    const link = await (await fetchApp(`/api/boards/${board.id}/shares`, json(owner, { role: "editor" }))).json<any>();
+    const { token } = await (await fetchApp("/api/tokens", json(owner, { name: "t" }))).json<any>();
+    await endTrial(ownerId);
+
+    expect((await billing(owner)).status).toBe("lapsed");
+    const info = await (await fetchApp(`/api/boards/${board.id}`, { headers: { Cookie: owner } })).json<any>();
+    expect(info).toMatchObject({ role: "owner", locked: true });
+    const rename = await fetchApp(`/api/boards/${board.id}`, json(owner, { title: "x" }, "PATCH"));
+    expect(rename.status).toBe(402);
+    expect((await rename.json<any>()).error).toMatch(/Subscribe in Settings/);
+    const viaLink = await fetchApp(`/api/boards/${board.id}?share=${link.token}`, { method: "PATCH", headers: { Cookie: guest }, body: '{"title":"x"}' });
+    expect(viaLink.status).toBe(402);
+    expect((await viaLink.json<any>()).error).toMatch(/owner's Vizo subscription has ended/);
+    expect((await fetchApp("/api/boards", json(owner, { title: "New" }))).status).toBe(402);
+    expect((await mcp(token, "create_board", { title: "x" })).body.result.isError).toBe(true);
+    const draw = await mcp(token, "add_shapes", { boardId: board.id, shapes: [{ type: "rectangle", x: 0, y: 0, width: 10, height: 10 }] });
+    expect(JSON.stringify(draw.body)).toMatch(/read-only/);
+
+    expect((await fetchApp(`/api/boards/${board.id}/elements`, { headers: { Cookie: owner } })).status).toBe(200);
+    expect((await fetchApp(`/api/boards/${board.id}/shares/${link.token}`, json(owner, undefined, "DELETE"))).status).toBe(200);
+    expect((await fetchApp(`/api/boards/${board.id}`, json(owner, undefined, "DELETE"))).status).toBe(200);
+  });
+
+  it("comped accounts are never locked", async () => {
+    const c = await login("comped1");
+    const { id } = await me(c);
+    await env.DB.prepare("UPDATE users SET comped = 1, trial_ends_at = 0 WHERE id = ?").bind(id).run();
+    expect((await billing(c)).status).toBe("free");
+    expect((await fetchApp("/api/boards", json(c, { title: "B" }))).status).toBe(201);
+  });
+
+  it("checkout creates the customer once and carries the trial's remaining days over", async () => {
+    const c = await login("buyer1");
+    const { id } = await me(c);
+    const calls = mockStripe({
+      "POST /v1/customers": () => ({ id: "cus_buyer1" }),
+      "GET /v1/prices": () => ({ data: [{ id: "price_year" }] }),
+      "POST /v1/checkout/sessions": () => ({ url: "https://checkout.stripe.com/c/pay/cs_test_1" }),
+    });
+    const r = await fetchApp("/api/billing/checkout", json(c, { interval: "year" }));
+    expect(r.status).toBe(200);
+    expect((await r.json<any>()).url).toBe("https://checkout.stripe.com/c/pay/cs_test_1");
+    const session = calls.find((x) => x.path === "/v1/checkout/sessions")!.body;
+    expect(session.get("customer")).toBe("cus_buyer1");
+    expect(session.get("mode")).toBe("subscription");
+    expect(session.get("line_items[0][price]")).toBe("price_year");
+    expect(session.has("payment_method_types[0]")).toBe(false);
+    expect(Number(session.get("subscription_data[trial_end]"))).toBeGreaterThan(Date.now() / 1000 + 13 * 86400);
+    expect(calls.find((x) => x.path === "/v1/prices")!.body.get("lookup_keys[0]")).toBe("vizo_yearly");
+    const row = await env.DB.prepare("SELECT stripe_customer_id FROM users WHERE id = ?").bind(id).first<any>();
+    expect(row.stripe_customer_id).toBe("cus_buyer1");
+
+    await fetchApp("/api/billing/checkout", json(c, { interval: "month" }));
+    expect(calls.filter((x) => x.path === "/v1/customers")).toHaveLength(1);
+    expect((await fetchApp("/api/billing/checkout", json(c, { interval: "week" }))).status).toBe(400);
+  });
+
+  it("webhooks are verified, then the customer's subscription is re-read from Stripe", async () => {
+    const c = await login("sub1");
+    const { id } = await me(c);
+    await env.DB.prepare("UPDATE users SET stripe_customer_id = 'cus_sub1', trial_ends_at = 0 WHERE id = ?").bind(id).run();
+    const board = await (await fetchApp("/api/boards", json(c, { title: "B" }))).json<any>();
+    expect(board.error).toBeTruthy(); // lapsed: can't create
+
+    const end = Math.floor(Date.now() / 1000) + 30 * 86400;
+    let subs: any[] = [
+      { id: "sub_old", status: "canceled", created: 1, ended_at: 100, items: { data: [{ current_period_end: 100, price: { recurring: { interval: "month" } } }] } },
+      { id: "sub_new", status: "active", created: 2, cancel_at_period_end: false, items: { data: [{ current_period_end: end, price: { recurring: { interval: "year" } } }] } },
+    ];
+    const calls = mockStripe({ "GET /v1/subscriptions": () => ({ data: subs }) });
+    const event = { id: "evt_1", type: "customer.subscription.updated", data: { object: { id: "sub_old", customer: "cus_sub1" } } };
+
+    expect((await fetchApp("/api/billing/webhook", { ...(await signed(event)), body: JSON.stringify({ ...event, id: "evt_x" }) })).status).toBe(400);
+    expect((await fetchApp("/api/billing/webhook", await signed(event, "whsec_wrong"))).status).toBe(400);
+    expect(calls).toHaveLength(0);
+
+    expect((await fetchApp("/api/billing/webhook", await signed(event))).status).toBe(200);
+    expect(calls[0].body.get("customer")).toBe("cus_sub1");
+    // the live subscription wins over the newer event about the canceled one
+    expect(await billing(c)).toMatchObject({ status: "active", interval: "year", periodEnd: end * 1000, cancelAt: null });
+    expect((await fetchApp("/api/boards", json(c, { title: "B" }))).status).toBe(201);
+
+    subs = [{ ...subs[1], status: "canceled", ended_at: Math.floor(Date.now() / 1000) }];
+    await fetchApp("/api/billing/webhook", await signed({ ...event, type: "customer.subscription.deleted" }));
+    expect((await billing(c)).status).toBe("lapsed");
+
+    // events for unknown customers and unhandled types are acknowledged without calling Stripe
+    const before = calls.length;
+    expect((await fetchApp("/api/billing/webhook", await signed({ ...event, data: { object: { customer: "cus_other" } } }))).status).toBe(200);
+    expect((await fetchApp("/api/billing/webhook", await signed({ ...event, type: "invoice.created" }))).status).toBe(200);
+    expect(calls.length).toBe(before);
+  });
+
+  it("deleting the account cancels a live subscription", async () => {
+    const c = await login("leaver1");
+    const { id, email } = await me(c);
+    await env.DB.prepare("UPDATE users SET stripe_customer_id = 'cus_l', sub_id = 'sub_l', sub_status = 'active' WHERE id = ?").bind(id).run();
+    const calls = mockStripe({ "DELETE /v1/subscriptions/sub_l": () => ({ id: "sub_l", status: "canceled" }) });
+    const r = await fetchApp("/api/me", json(c, { confirm: email }, "DELETE"));
+    expect(await r.json<any>()).toEqual({ done: true });
+    expect(calls.map((x) => `${x.method} ${x.path}`)).toEqual(["DELETE /v1/subscriptions/sub_l"]);
   });
 });

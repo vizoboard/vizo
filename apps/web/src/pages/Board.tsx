@@ -337,7 +337,7 @@ export function BoardPage({ boardId, me }: { boardId: string; me: Me | null }) {
         showTree={showTree}
         onToggleTree={() => toggleTree(!showTree)}
         onHistory={() => setDialog("history")}
-        onShare={role === "owner" ? () => setDialog("share") : null}
+        onShare={role === "owner" || board?.role === "owner" ? () => setDialog("share") : null}
       />
       <div className="board-body">
       {showTree && excal && <TreePanel excal={excal} readOnly={role === "viewer"} onClose={() => toggleTree(false)} />}
@@ -413,7 +413,19 @@ export function BoardPage({ boardId, me }: { boardId: string; me: Me | null }) {
           </div>
         ))}
       </div>
-      {role === "viewer" && <div className="badge-readonly">View only</div>}
+      {board?.locked ? (
+        <div className="badge-readonly">
+          {board.role === "owner" ? (
+            <>
+              Read-only: your trial or subscription has ended. <a href="/app/settings#plan">Subscribe</a>
+            </>
+          ) : (
+            "Read-only: the owner's subscription has ended"
+          )}
+        </div>
+      ) : (
+        role === "viewer" && <div className="badge-readonly">View only</div>
+      )}
 
       {dialog === "share" && <ShareDialog boardId={boardId} onClose={() => setDialog(null)} />}
       {(dialog === "png" || dialog === "copy-png") && excal && (

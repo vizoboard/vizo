@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api, fmtTime, type Me } from "../lib/api";
 import { Header } from "../components/Header";
 import { CopyField } from "../components/Dialogs";
+import { daysLeft, fmtDate, getBilling, manageBilling, PLANS, subscribe, type Billing } from "../lib/billing";
 
 interface Agent {
   id: string;
@@ -146,9 +147,99 @@ export function Settings({ me }: { me: Me }) {
           Excalidraw and other open-source software: <a href="/third-party-notices.txt">licenses</a>.
         </p>
 
+        <Plan />
         <DeleteAccount me={me} />
       </main>
     </div>
+  );
+}
+
+/**
+ * Vizo Cloud plan: trial days left, Subscribe (Stripe Checkout), Manage billing (Stripe portal).
+ * Hidden when this Vizo has no billing. Back from Checkout (?billing=done), it polls until the
+ * webhook has recorded the subscription.
+ */
+function Plan() {
+  const [b, setB] = useState<Billing | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const returning = new URLSearchParams(location.search).get("billing") === "done";
+  useEffect(() => {
+    let tries = 0;
+    let timer: ReturnType<typeof setTimeout>;
+    const load = () =>
+      getBilling().then((r) => {
+        setB(r);
+        if (returning && r.status !== "active" && r.status !== "past_due" && ++tries < 10) timer = setTimeout(load, 1500);
+      });
+    load();
+    return () => clearTimeout(timer);
+  }, []);
+  useEffect(() => {
+    if (b && (returning || location.hash === "#plan")) document.getElementById("plan")?.scrollIntoView();
+  }, [!!b]);
+  if (!b || b.status === "off") return null;
+  const go = (fn: () => Promise<void>) => async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await fn();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setBusy(false);
+    }
+  };
+  const live = b.status === "active" || b.status === "past_due";
+  return (
+    <section id="plan">
+      <h2>Plan</h2>
+      {b.status === "free" && <p>Your account is free: no billing.</p>}
+      {b.status === "trial" && (
+        <p>
+          Free trial: <b>{daysLeft(b.trialEndsAt!)} days left</b> (until {fmtDate(b.trialEndsAt!)}). Subscribe any time; the days left
+          stay free and your first payment is when the trial ends.
+        </p>
+      )}
+      {b.status === "lapsed" && (
+        <p className="notice">
+          <span>
+            Your {b.hasCustomer ? "subscription" : "trial"} ended{b.lapsedAt ? ` on ${fmtDate(b.lapsedAt)}` : ""}. Your boards are
+            read-only: you can open, export and delete them. Subscribe to edit them again.
+          </span>
+        </p>
+      )}
+      {b.status === "active" && (
+        <p>
+          Vizo Cloud, billed {b.interval === "year" ? "yearly" : "monthly"}.{" "}
+          {b.cancelAt ? `Ends on ${fmtDate(b.cancelAt)}; it won't renew.` : b.periodEnd ? `Next payment on ${fmtDate(b.periodEnd)}.` : ""}
+        </p>
+      )}
+      {b.status === "past_due" && (
+        <p className="notice">
+          <span>Your last payment didn't go through. Update your card in Manage billing to keep your boards editable.</span>
+        </p>
+      )}
+      {returning && !live && b.status !== "free" && <p className="muted small">Confirming your subscription…</p>}
+      {(b.status === "trial" || b.status === "lapsed") && (
+        <div className="row gap-sm">
+          {(["month", "year"] as const).map((i) => (
+            <button key={i} className={`btn${i === "year" ? " primary" : ""}`} disabled={busy} onClick={go(() => subscribe(i))}>
+              Subscribe: {PLANS[i].price} / {PLANS[i].per}
+            </button>
+          ))}
+        </div>
+      )}
+      {b.hasCustomer && (
+        <p>
+          <button className="btn" disabled={busy} onClick={go(manageBilling)}>
+            Manage billing
+          </button>{" "}
+          <span className="muted small">Change plan or card, download invoices, or cancel.</span>
+        </p>
+      )}
+      {error && <p className="error">{error}</p>}
+      <p className="muted small">Only board owners pay. People you share boards with, and agents, don't need a plan.</p>
+    </section>
   );
 }
 

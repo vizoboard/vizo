@@ -2,18 +2,25 @@ import { useEffect, useRef, useState } from "react";
 import { api, fmtTime, navigate, type BoardInfo, type Me } from "../lib/api";
 import { Header } from "../components/Header";
 import { downloadAll, importFiles } from "../lib/backup";
+import { daysLeft, getBilling, type Billing } from "../lib/billing";
 
 export function Dashboard({ me }: { me: Me }) {
   const [boards, setBoards] = useState<BoardInfo[] | null>(null);
   const load = () => api<BoardInfo[]>("/api/boards").then(setBoards);
+  const [billing, setBilling] = useState<Billing | null>(null);
   useEffect(() => {
     load();
+    getBilling().then(setBilling, () => {});
     document.title = "Boards · Vizo";
   }, []);
 
   const create = async () => {
-    const b = await api<BoardInfo>("/api/boards", { method: "POST", json: { title: "Untitled board" } });
-    navigate(`/app/b/${b.id}`);
+    try {
+      const b = await api<BoardInfo>("/api/boards", { method: "POST", json: { title: "Untitled board" } });
+      navigate(`/app/b/${b.id}`);
+    } catch (e) {
+      setStatus({ text: e instanceof Error ? e.message : String(e), busy: false, error: true });
+    }
   };
   const rename = async (b: BoardInfo) => {
     const title = prompt("Board title", b.title);
@@ -84,6 +91,7 @@ export function Dashboard({ me }: { me: Me }) {
             </button>
           </div>
         </div>
+        <PlanBanner billing={billing} />
         {status && (
           <p className={`status-line${status.error ? " error" : ""}`} role="status">
             {status.text}
@@ -127,5 +135,22 @@ export function Dashboard({ me }: { me: Me }) {
         </div>
       </main>
     </div>
+  );
+}
+
+/** Trial countdown (last week only), a failed payment, or read-only boards; links to the Plan section in Settings. */
+function PlanBanner({ billing: b }: { billing: Billing | null }) {
+  if (!b) return null;
+  let text: string | null = null;
+  if (b.status === "trial" && b.trialEndsAt && daysLeft(b.trialEndsAt) <= 7) {
+    const d = daysLeft(b.trialEndsAt);
+    text = `Your free trial ends in ${d} day${d === 1 ? "" : "s"}.`;
+  } else if (b.status === "past_due") text = "Your last payment didn't go through. Update your card to keep editing.";
+  else if (b.status === "lapsed") text = "Your boards are read-only because your trial or subscription has ended.";
+  if (!text) return null;
+  return (
+    <p className={`status-line${b.status === "trial" ? "" : " error"}`} role="status">
+      {text} <a href="/app/settings#plan">{b.status === "past_due" ? "Manage billing" : "Subscribe"}</a>
+    </p>
   );
 }

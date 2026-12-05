@@ -17,6 +17,8 @@ export interface BoardInfo {
   updated_at: number;
   has_thumbnail?: number;
   signedIn?: boolean;
+  /** The owner has no trial or subscription: view-only for everyone. */
+  locked?: boolean;
 }
 
 export class ApiError extends Error {

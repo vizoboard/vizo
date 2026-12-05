@@ -38,6 +38,7 @@ import { createBoard, getBoard, listBoards, resolveRole, type Role } from "../db
 import { roomStub } from "../app";
 import type { Actor } from "../room";
 import { ImageError, imagesAsDataURLs, MAX_IMAGE_BYTES, putImage, tooLarge } from "../files";
+import { billingRow, hasAccess, lockedMessage } from "../billing";
 import { INSTRUCTIONS, DIRECT_NOTE, EXPLAIN_PROMPT, SPEC_GUIDE } from "./docs";
 
 interface Props {
@@ -69,10 +70,12 @@ function boardIdFrom(input: string): string {
 async function access(boardRef: string, need: Role) {
   const p = me();
   const boardId = boardIdFrom(boardRef);
-  const role = await resolveRole(env.DB, boardId, p.userId, null);
-  if (!role) throw new ToolError(`Board '${boardId}' not found or you have no access. Use list_boards.`);
+  const access = await resolveRole(env, boardId, p.userId, null);
+  if (!access) throw new ToolError(`Board '${boardId}' not found or you have no access. Use list_boards.`);
+  const { role, locked } = access;
   const rank = { viewer: 1, editor: 2, owner: 3 };
   if (rank[role] < rank[need]) throw new ToolError(`You only have ${role} access to this board.`);
+  if (locked && need === "editor") throw new ToolError(lockedMessage(role));
   return { p, boardId, room: roomStub(env, boardId), actor: actorOf(p) };
 }
 
@@ -220,6 +223,7 @@ export function createServer(ctx: McpRequestContext): McpServer {
     },
     safe(async ({ title }: { title: string }) => {
       const p = me();
+      if (!hasAccess(env, await billingRow(env.DB, p.userId))) throw new ToolError(lockedMessage("owner"));
       const b = await createBoard(env.DB, p.userId, title);
       return json({ boardId: b.id, url: boardUrl(b.id), hint: "Share the url with the user, then call draw_diagram." });
     }),

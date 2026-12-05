@@ -1,3 +1,5 @@
+import { BILLING_COLUMNS, hasAccess, TRIAL_MS, type BillingRow } from "./billing";
+
 export type Role = "owner" | "editor" | "viewer";
 
 export interface User {
@@ -47,8 +49,8 @@ export async function upsertGoogleUser(
   if (!mayCreate(p.email)) return null;
   const id = newId("u");
   await db
-    .prepare("INSERT INTO users (id, google_sub, email, name, avatar_url, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-    .bind(id, p.sub, p.email, p.name, p.picture ?? null, now())
+    .prepare("INSERT INTO users (id, google_sub, email, name, avatar_url, created_at, trial_ends_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .bind(id, p.sub, p.email, p.name, p.picture ?? null, now(), now() + TRIAL_MS)
     .run();
   return { id, email: p.email, name: p.name, avatar_url: p.picture ?? null };
 }
@@ -107,17 +109,28 @@ export async function listBoards(db: D1Database, userId: string) {
   return r.results;
 }
 
-/** Effective role of a user and/or share-link bearer on a board (highest wins). */
-export async function resolveRole(db: D1Database, boardId: string, userId: string | null, shareToken: string | null): Promise<Role | null> {
-  const board = await getBoard(db, boardId);
+export interface Access {
+  role: Role;
+  /** The owner has no trial or subscription (billing.ts): everyone, the owner included, may only view. */
+  locked: boolean;
+}
+
+/** Effective role of a user and/or share-link bearer on a board (highest wins), and whether the board is locked. */
+export async function resolveRole(env: Env, boardId: string, userId: string | null, shareToken: string | null): Promise<Access | null> {
+  const db = env.DB;
+  const board = await db
+    .prepare(`SELECT b.owner_id, ${BILLING_COLUMNS.split(", ").map((c) => `u.${c}`).join(", ")} FROM boards b JOIN users u ON u.id = b.owner_id WHERE b.id = ?`)
+    .bind(boardId)
+    .first<BillingRow & { owner_id: string }>();
   if (!board) return null;
+  const locked = !hasAccess(env, board);
   let role: Role | null = null;
   const rank = { viewer: 1, editor: 2, owner: 3 } as const;
   const bump = (r: Role | null | undefined) => {
     if (r && (!role || rank[r] > rank[role])) role = r;
   };
   if (userId) {
-    if (board.owner_id === userId) return "owner";
+    if (board.owner_id === userId) return { role: "owner", locked };
     const m = await db.prepare("SELECT role FROM board_members WHERE board_id = ? AND user_id = ?").bind(boardId, userId).first<{ role: Role }>();
     bump(m?.role);
   }
@@ -128,7 +141,8 @@ export async function resolveRole(db: D1Database, boardId: string, userId: strin
       .first<{ role: Role }>();
     bump(s?.role);
   }
-  return role;
+  const r = role as Role | null;
+  return r ? { role: r, locked } : null;
 }
 
 // ---------- api tokens ----------

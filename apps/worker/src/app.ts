@@ -5,6 +5,7 @@ import { devLogin, googleCallback, googleLogin, loadUser, logout, SESSION_COOKIE
 import { createBoard, getBoard, listBoards, newId, now, randomToken, resolveRole, sha256, userForApiToken, type Role } from "./db";
 import type { Actor, BoardRoom } from "./room";
 import { gunzipJson } from "./gzip";
+import { billingOn, billingRow, billingSummary, cancelSubscription, checkoutUrl, handleWebhook, hasAccess, lockedMessage, PRICE_LOOKUP, portalUrl, StripeError, type Interval } from "./billing";
 import { FILE_ID, fileKey, ImageError, MAX_IMAGE_BYTES, putImage, tooLarge } from "./files";
 import type { El } from "@vizo/diagram";
 
@@ -25,7 +26,7 @@ const requireUser = (c: Ctx) => {
 
 class HttpError extends Error {
   constructor(
-    public status: 400 | 401 | 403 | 404 | 413,
+    public status: 400 | 401 | 402 | 403 | 404 | 409 | 413 | 502,
     message: string,
   ) {
     super(message);
@@ -33,6 +34,7 @@ class HttpError extends Error {
 }
 app.onError((err, c) => {
   if (err instanceof HttpError) return c.json({ error: err.message }, err.status);
+  if (err instanceof StripeError) return c.json({ error: "Billing is unavailable right now. Please try again later." }, 502);
   console.error(err);
   return c.json({ error: "Internal error" }, 500);
 });
@@ -42,11 +44,14 @@ const shareTokenOf = (c: Ctx) => c.req.header("X-Share-Token") ?? c.req.query("s
 async function boardAccess(c: Ctx, need: Role) {
   const id = c.req.param("id")!;
   const user = c.get("user");
-  const role = await resolveRole(c.env.DB, id, user?.id ?? null, shareTokenOf(c));
-  if (!role) throw new HttpError(user ? 404 : 401, "Board not found or access denied");
+  const access = await resolveRole(c.env, id, user?.id ?? null, shareTokenOf(c));
+  if (!access) throw new HttpError(user ? 404 : 401, "Board not found or access denied");
+  const { role, locked } = access;
   const rank = { viewer: 1, editor: 2, owner: 3 };
   if (rank[role] < rank[need]) throw new HttpError(403, `Requires ${need} access`);
-  return { id, role, user };
+  // A locked board is view-only for everyone; its owner can still delete it and manage its links.
+  if (locked && need === "editor") throw new HttpError(402, lockedMessage(role));
+  return { id, role, user, locked };
 }
 
 /** Promise-returning view of BoardRoom's RPC surface (avoids deep RPC type instantiation). */
@@ -78,15 +83,16 @@ app.get("/api/boards", async (c) => {
 
 app.post("/api/boards", async (c) => {
   const u = requireUser(c);
+  if (!hasAccess(c.env, await billingRow(c.env.DB, u.id))) throw new HttpError(402, lockedMessage("owner"));
   const body = await c.req.json<{ title?: string }>().catch(() => ({}) as { title?: string });
   const b = await createBoard(c.env.DB, u.id, (body.title ?? "").trim().slice(0, 120) || "Untitled board");
   return c.json({ ...b, role: "owner" }, 201);
 });
 
 app.get("/api/boards/:id", async (c) => {
-  const { id, role, user } = await boardAccess(c, "viewer");
+  const { id, role, user, locked } = await boardAccess(c, "viewer");
   const b = (await getBoard(c.env.DB, id))!;
-  return c.json({ ...b, role, signedIn: !!user });
+  return c.json({ ...b, role, locked, signedIn: !!user });
 });
 
 app.patch("/api/boards/:id", async (c) => {
@@ -186,13 +192,13 @@ app.put("/api/boards/:id/files/:fileId", async (c) => {
 // WebSocket → BoardRoom
 app.get("/api/boards/:id/ws", async (c) => {
   if (c.req.header("Upgrade") !== "websocket") throw new HttpError(400, "Expected WebSocket upgrade");
-  const { id, role, user } = await boardAccess(c, "viewer");
+  const { id, role, user, locked } = await boardAccess(c, "viewer");
   const actor: Actor = user
     ? { id: user.id, name: user.name, avatarUrl: user.avatar_url, kind: "human" }
     : { id: `anon:${randomToken(6)}`, name: c.req.query("name")?.slice(0, 40) || "Guest", kind: "human" };
   const headers = new Headers(c.req.raw.headers);
   headers.set("X-Vizo-Board", id);
-  headers.set("X-Vizo-Role", role);
+  headers.set("X-Vizo-Role", locked ? "viewer" : role);
   headers.set("X-Vizo-Actor", JSON.stringify(actor));
   return roomStub(c.env, id).fetch(new Request(c.req.raw.url, { headers }));
 });
@@ -348,6 +354,8 @@ app.delete("/api/me", async (c) => {
   const owned = await c.env.DB.prepare("SELECT id FROM boards WHERE owner_id = ? LIMIT ?").bind(u.id, DELETE_BATCH + 1).all<{ id: string }>();
   for (const b of owned.results.slice(0, DELETE_BATCH)) await deleteBoard(c.env, b.id);
   if (owned.results.length > DELETE_BATCH) return c.json({ done: false });
+  const billing = await billingRow(c.env.DB, u.id);
+  if (billing) await cancelSubscription(c.env, billing);
   for (const g of await userGrants(c, u.id)) await oauth(c).revokeGrant(g.id, u.id);
   await c.env.DB.batch([
     c.env.DB.prepare("DELETE FROM board_members WHERE user_id = ?").bind(u.id),
@@ -359,6 +367,37 @@ app.delete("/api/me", async (c) => {
   deleteCookie(c, SESSION_COOKIE, { path: "/" });
   return c.json({ done: true });
 });
+
+// ------------------------------------------------------------------ billing (billing.ts)
+app.get("/api/billing", async (c) => {
+  const u = requireUser(c);
+  return c.json(billingSummary(c.env, (await billingRow(c.env.DB, u.id))!));
+});
+
+const requireBilling = (c: Ctx) => {
+  if (!billingOn(c.env)) throw new HttpError(404, "Billing is not enabled on this Vizo");
+  return requireUser(c);
+};
+const originOf = (c: Ctx) => new URL(c.req.url).origin;
+
+app.post("/api/billing/checkout", async (c) => {
+  const u = requireBilling(c);
+  const { interval } = await c.req.json<{ interval?: string }>().catch(() => ({ interval: undefined }));
+  if (!interval || !(interval in PRICE_LOOKUP)) throw new HttpError(400, "interval must be month or year");
+  const row = (await billingRow(c.env.DB, u.id))!;
+  const s = billingSummary(c.env, row).status;
+  if (s === "active" || s === "past_due" || s === "free") throw new HttpError(409, "You already have a subscription. Manage it from Settings.");
+  return c.json({ url: await checkoutUrl(c.env, u, row, interval as Interval, originOf(c)) });
+});
+
+app.post("/api/billing/portal", async (c) => {
+  const u = requireBilling(c);
+  const row = (await billingRow(c.env.DB, u.id))!;
+  if (!row.stripe_customer_id) throw new HttpError(400, "No billing account yet. Subscribe first.");
+  return c.json({ url: await portalUrl(c.env, row.stripe_customer_id, originOf(c)) });
+});
+
+app.post("/api/billing/webhook", (c) => handleWebhook(c.env, c.req.raw));
 
 // ------------------------------------------------------------------ MCP OAuth consent
 const esc = (s: string) => s.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]!);
